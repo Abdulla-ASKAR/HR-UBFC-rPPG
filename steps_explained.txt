@@ -1,0 +1,625 @@
+HEART-RATE FROM THE GREEN CHANNEL OF A FACE VIDEO - COMPLETE EXPLANATION
+=======================================================================
+(Project folder: final_2. It is a standalone project: own data, own model,
+own code. Nothing outside this folder is needed.)
+
+CONTENTS
+  1. Goal and rules
+  2. Data (42 subjects)
+  3. Folder structure
+  4. Methods and algorithms explained from zero (what / how / why)
+  5. Line-by-line walkthrough of every code file
+  6. Experiments and results
+  7. Output files
+  8. Extra details
+  9. Honest limits
+ 10. How to run
+ 11. Development log (everything that was done, in order)
+
+
+1. GOAL AND RULES
+-----------------
+Estimate a person's heart rate (HR, in beats per minute = BPM) from an
+ordinary face video, using ONLY the green colour channel of the skin
+(remote photoplethysmography, rPPG), and compare it with a reference heart
+rate measured by a finger sensor.
+Rules:
+  - green channel only;
+  - no machine learning for the heart rate itself (only filters and FFT);
+  - MediaPipe (a pre-trained face model) is allowed and is used ONLY to find
+    where the face and the skin regions are;
+  - forehead and cheeks can be used as skin regions;
+  - short, simple, readable code, one folder per step;
+  - the folder is independent (own data, model and code) and ends with a
+    results Excel file (final_results.xlsx).
+
+Pipeline in one picture:
+  video -> MediaPipe face points -> forehead / left cheek / right cheek outlines
+        -> skin pixels -> mean green per frame (3 signals)
+        -> difference -> clip spikes -> band-pass 0.7-3.0 Hz
+        -> 20 s windows -> FFT spectrum of each region -> add the 3 spectra
+        -> strongest peak = heart rate -> median of last 3 windows
+        -> compare with the reference -> MAE, RMSE, MAPE, r -> Excel report
+
+Main result (42 subjects, 320 scored windows):
+   MAE 3.82 BPM, RMSE 7.02 BPM, MAPE 4.18 %, Pearson r 0.93, bias -0.75 BPM.
+A basic baseline (forehead only, raw green signal, band-pass + Welch peak) on
+the same data gives MAE 19.05 BPM, r 0.39 (see section 6).
+
+
+2. DATA (42 SUBJECTS)
+---------------------
+Subjects: 1, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 23, 24,
+25, 26, 27, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
+47, 48, 49  (42 in total). Each subject folder contains:
+  vid.mp4          the face video (about 640x480, about 30 frames/s, ~45-70 s)
+  ground_truth.csv one row per video frame: frame_index, timestamp_seconds,
+                   timestamp_ms, ppg_signal (finger pulse signal), hr_bpm
+                   (heart rate computed from the finger sensor)
+Data checks done: the number of video frames equals the number of reference
+rows for all 42 subjects; MediaPipe found the face in 100 % of the frames of
+all subjects (timing_alignment.csv).
+Reference rule: reference values hr_bpm <= 10 are invalid (sensor lost the
+finger) and are ignored.
+
+
+3. FOLDER STRUCTURE
+-------------------
+  final_2/
+    README.md, steps_explained.txt (this file), final_results.xlsx
+    models/face_landmarker.task        MediaPipe face model
+    python_code/                       one folder per step
+        01_landmark_tracking/track_landmarks.py    MediaPipe -> roi_landmarks.csv + landmarks.mp4
+        02_green_extraction/extract_green.py       skin mask + green mean -> regions_green.csv + roi_detected.mp4
+        03_hr_estimation/estimate_hr.py            HR windows, metrics, timing check
+        04_subject_excel/export_subject_excel.py   ground_truth.xlsx, processing.xlsx per subject
+        05_final_summary/build_final_report.py     final_results.xlsx
+    subjectN/  (42 folders)
+        vid.mp4, ground_truth.csv, ground_truth.xlsx      input data
+        roi_landmarks.csv     the 3 region outlines (pixels) for every frame
+        landmarks.mp4         video with the MediaPipe face-mesh dots + region outlines
+        regions_green.csv     per frame: valid skin pixels and mean green of each region
+        roi_detected.mp4      video where the kept skin pixels are tinted green
+        hr_windows.csv        estimate vs reference for every 20 s window
+        metrics.csv           MAE, MSE, RMSE, MAPE, bias, Pearson r of the subject
+        timing_alignment.csv  frame/reference count check, % of frames with a face
+        processing.xlsx       Excel with all of the above
+The dots in landmarks.mp4 are the points returned by the MediaPipe
+FaceLandmarker model; the code only draws them.
+
+
+4. METHODS AND ALGORITHMS EXPLAINED FROM ZERO
+=============================================
+(what it is, how it works, why we use it, what it does in our code)
+Reading order follows the data: video -> face -> pixels -> signal -> clean
+signal -> spectrum -> heart rate -> error numbers.
+
+Reading order follows the data: video -> face -> pixels -> signal -> clean
+signal -> spectrum -> heart rate -> error numbers.
+
+
+4.1  THE BIG IDEA: REMOTE PHOTOPLETHYSMOGRAPHY (rPPG)
+-----------------------------------------------------
+WHAT: measuring the heart rate from a normal camera, without touching the
+person.
+HOW IT WORKS (physics): with every heart beat the heart pushes blood into the
+skin. The amount of blood in the small vessels of the skin goes up and down
+with the pulse. Blood contains haemoglobin which ABSORBS light. When there is
+more blood, the skin absorbs more light, so it reflects a little less. The
+light intensity that reaches the camera after passing through absorbing
+material follows the Beer-Lambert law:
+        I = I0 * exp( - e * c * l )
+   I0 = light that enters, e = absorption of the material, c = concentration
+   (how much blood), l = path length. When c or l grows a little with the pulse,
+   I becomes a little smaller. So the brightness of the skin pixels vibrates
+   with the heart rate, but VERY weakly (a change of only a fraction of one
+   grey level out of 255 - you cannot see it with the eye).
+WHY WE NEED SIGNAL PROCESSING: that tiny periodic change is hidden under much
+bigger changes (light flicker, head movement, breathing, camera noise). All the
+steps below are tools to bring the tiny pulse out of these disturbances.
+
+4.2  WHY THE GREEN CHANNEL
+--------------------------
+A colour video has Red, Green and Blue values for each pixel. Haemoglobin
+absorbs green (and blue) light strongly, but red light penetrates deeper and is
+absorbed less, and blue light does not enter the skin deeply (it is weak, and
+camera noise is higher). Green is the best compromise: strong absorption by
+blood = strongest pulse signal, and cameras have twice as many green sensors
+(Bayer pattern: R G G B), so the green channel also has the lowest noise.
+This is why the classic rPPG method uses the green channel.
+In OpenCV the colour order is Blue, Green, Red, so green = index 1.
+
+4.3  MEDIAPIPE FACE LANDMARKER (finding where the skin is)
+----------------------------------------------------------
+WHAT: a pre-trained neural network from Google. It is the ONLY learned model
+in our pipeline and it is used only to FIND the face; it does not know
+anything about heart rate.
+HOW IT WORKS (in simple words): (1) a fast face DETECTOR finds a box around
+the face; (2) a second network (face-mesh regressor) looks at the face crop and
+predicts the 3-D position of about 478 points on the face (eye corners, lips,
+nose, forehead, cheeks, jaw...). Each point has a fixed number (the same
+number is always the same place of the face, e.g. point 10 is the top of the
+forehead, point 1 the nose tip). Coordinates are NORMALISED: x and y between 0
+and 1 relative to the image, so pixel = x*width, y*height.
+VIDEO MODE: in video mode the model does not search the face from scratch in
+every frame; it uses the face of the previous frame as a starting point
+(tracking). This is faster and the points do not jump between frames, which is
+important because a jumping region would create fake signal changes. It needs
+increasing time stamps in milliseconds, so we give it the time of each frame.
+WHY WE USE IT: the pulse is measured in a SPECIFIC small piece of skin that has
+to follow the head when it moves. Landmarks give us that piece of skin in
+every frame automatically. The dots you see in landmarks.mp4 are exactly these
+points drawn as small circles.
+
+4.4  REGIONS OF INTEREST (ROI): FOREHEAD, LEFT CHEEK, RIGHT CHEEK
+----------------------------------------------------------------
+WHAT: three polygons made from chosen landmark numbers.
+WHY THESE PLACES: forehead and cheeks are large, flat, have thin skin with
+many small blood vessels, and are usually not covered (unlike the neck, hands
+or the area around the eyes and mouth which move a lot when blinking, talking).
+WHY SHRINK: points on the border of a region lie on edges (hair, eyebrows,
+face border, nostrils) where a tiny head movement changes the colour much more
+than the pulse does. Shrinking the polygon towards its centre keeps the inner
+part:   P' = C + s*(P - C)   where C = average of the points and s<1.
+   s = 0.65 for the forehead (the forehead polygon is wide and touches hair and
+   eyebrows) and s = 0.85 for cheeks (they were too small with 0.7).
+The forehead is also moved up by 1.5 % of the image height (a common choice) so that it stays away from the eyebrows.
+WHY THREE REGIONS: see 4.13 (fusion).
+
+4.5  SKIN MASK IN HSV COLOUR SPACE
+----------------------------------
+WHAT: a rule that decides for each pixel "is it skin or not".
+HSV = Hue (the colour type, 0-179 in OpenCV), Saturation (how strong the colour
+is, 0-255) and Value (brightness, 0-255). We use HSV because skin colour is
+much easier to describe by hue and saturation than by R,G,B values, which
+change a lot when the light is brighter or darker.
+OUR RULE: keep a pixel if hue is 0-25 (reddish/orange) or 130-179 (pink/red on
+the other side of the hue circle), saturation 15-160 (not grey, not too
+colourful) and value 60-250 (not too dark, not burnt). Then remove "glare":
+very bright and almost white pixels (value >= 235 and saturation <= 35), which
+are reflections of the light on the skin and carry no blood information.
+WHY: non-skin pixels (eyebrows, hair, glasses frames, shadows, background that
+sneaks inside the polygon, shiny spots) would change the average colour in a
+way that has nothing to do with the pulse.
+LIMITATION (important, we saw it on subject 38): it is only a colour test.
+Reddish-brown or blond hair has a colour inside the skin range, so it is NOT
+removed. See section 8 for the consequences and ideas to improve.
+
+4.6  SPATIAL AVERAGING (one number per region per frame)
+-------------------------------------------------------
+        g(n) = (1/|M|) * sum over valid pixels of the green value
+WHY: each single pixel is noisy (camera sensor noise, video compression), and
+the pulse change is smaller than that noise. If the noise of different pixels
+is independent, averaging N pixels reduces the noise by about sqrt(N). With
+about 1000 pixels that is roughly 30 times less noise, so the tiny pulse
+becomes visible. This is the reason why we need regions and not single pixels.
+The result is a "time series": one number per frame = our raw rPPG signal.
+
+4.7  SAMPLING, FRAME RATE AND WHY WE COMPUTE fps FROM TIME STAMPS
+------------------------------------------------------------------
+The camera takes about 30 pictures per second, so our signal is sampled at
+fs = 30 Hz. By the Nyquist rule we can only see frequencies up to fs/2 = 15 Hz;
+heart rate is at most 3 Hz so this is enough. All filters and the FFT need the
+exact sampling frequency, so we calculate it from the real time stamps:
+        fs = (number of frames - 1) / (last time - first time)
+because the frame rate of these videos is not exactly constant (e.g. 29.26 or
+29.88 fps).
+HR UNITS: frequency f in Hz (beats per second) times 60 = beats per minute.
+Example: 1.5 Hz = 90 BPM. Our band 0.7-3.0 Hz = 42-180 BPM.
+
+4.8  FIRST DIFFERENCE  d(n) = g(n) - g(n-1)
+-------------------------------------------
+WHAT: subtract the previous sample from each sample = the change from one frame
+to the next (a very simple "derivative").
+WHY (the key improvement): the raw signal is dominated by very slow changes -
+light drifting, the person slowly moving, breathing (0.2-0.3 Hz), the camera
+auto-exposure. These slow components are 10-100 times stronger than the pulse,
+and a band-pass filter cannot remove them completely because it has a smooth
+slope: the slow noise just outside 0.7 Hz leaks into the band and the biggest
+FFT peak is often the noise at 55-65 BPM instead of the real pulse (the main error of the basic baseline method: 110 BPM people estimated at ~60).
+HOW IT HELPS: in the frequency domain the difference is a filter with gain
+        |H(f)| = 2 * |sin( pi * f / fs )|
+so the gain grows almost linearly with frequency (about 2*pi*f/fs for small f).
+With fs = 30 Hz:  0.05 Hz drift -> gain 0.010; 0.25 Hz breathing -> 0.052;
+1.5 Hz pulse -> 0.313. The pulse is amplified ~6 times relative to breathing and
+~30 times relative to slow drift. It is a "whitening/flattening" of the
+spectrum: the 1/f-like hill of the noise is compensated by the rising gain.
+RESULT: the biggest single gain of the whole project (MAE 18.1 -> 10.8).
+Side effect: high-frequency noise is also boosted, but the band-pass filter that
+comes next removes everything above 3 Hz.
+
+4.9  ROBUST SPIKE CLIPPING (MAD)
+--------------------------------
+PROBLEM: when the head moves quickly, or MediaPipe moves the region for one
+frame, the green value jumps and the difference signal has a huge spike. A
+spike is not periodic: its energy is spread across ALL frequencies, which
+creates false peaks and hides the pulse.
+STEP 1 - measure the normal size of the signal in a robust way:
+        MAD = median( | d - median(d) | )
+        s   = 1.48 * MAD
+   The median ignores extreme values (a few spikes do not change it), unlike
+   the normal standard deviation, which is blown up by the spikes themselves.
+   For normal (Gaussian) data, MAD*1.4826 equals the standard deviation, which
+   is why we multiply by 1.48: s is "the standard deviation of the normal part".
+STEP 2 - clip (limit) every value to +-2 s:
+        d'(n) = min( max( d(n), -2 s ), +2 s )
+   Values inside +-2 s are unchanged; larger ones are cut to the limit. We do
+   not delete the sample (that would break the time axis); we only reduce the
+   damage. MAE 10.8 -> 9.5.
+CHOICE OF 2: tested 1.5, 2, 2.5, 3, none; 2 gave the best error and is easy to
+explain ("anything bigger than two typical sizes is treated as motion").
+
+4.10  BUTTERWORTH BAND-PASS FILTER, ZERO-PHASE (sosfiltfilt)
+-----------------------------------------------------------
+WHAT: a filter that lets frequencies between 0.7 and 3.0 Hz through and
+reduces all others.
+WHY: heart rate can only be between about 42 and 180 BPM. Everything else is
+by definition not the pulse: breathing and drift below, camera flicker and
+noise above.
+BUTTERWORTH: a family of filters designed to be "maximally flat" in the pass-
+band: the magnitude response of a low-pass Butterworth of order N is
+        |H(f)| = 1 / sqrt( 1 + (f/fc)^(2N) )
+It has no ripples, so the heights of the spectrum inside the band are not
+distorted, and it falls off smoothly outside. A higher order falls off faster
+but can become unstable and rings more; we use order 3 (for band-pass the
+actual filter order is 6). Tested 2, 3, 4: almost the same.
+SOS ("second-order sections"): the filter is stored as a chain of small
+2nd-order parts instead of one big polynomial. This is numerically stable
+(a big polynomial filter can give wrong numbers because of rounding).
+FILTFILT (forward-backward): the signal is filtered once forward in time and
+once backward. A normal filter delays the signal (phase distortion) and
+shifts the pulses in time; forward-backward cancels the delay (zero phase) and
+squares the magnitude (twice the attenuation outside the band). Since we
+analyse a recorded video (offline) we are allowed to look at "future" samples.
+We also subtract the mean afterwards so the signal is centred on zero.
+
+4.11  WINDOWING, HANN WINDOW, FFT, ZERO PADDING, POWER SPECTRUM
+---------------------------------------------------------------
+WHY WINDOWS: heart rate changes over time, so we estimate it in 20-second
+pieces and move the piece by 5 seconds (overlap 75 %) to get a new HR value
+every 5 seconds. 20 s is a compromise: a longer piece gives a more precise
+frequency (resolution is 1/T = 0.05 Hz = 3 BPM) but reacts slowly; a shorter
+piece reacts fast but is less precise and more affected by noise. The first
+and last 5 s of the video are not used because the filter is less reliable at
+the edges and people move when the recording starts and stops.
+FOURIER TRANSFORM (DFT): any signal can be written as a sum of sine waves of
+different frequencies. The DFT tells how strong each frequency is:
+        X(k) = sum_{n=0}^{N-1} x(n) * exp( -j * 2*pi*k*n / N )
+        frequency of bin k:   f_k = k * fs / N
+If the person has a pulse of 1.5 Hz, the signal contains a strong sine wave at
+1.5 Hz, so |X(k)| is large near f = 1.5 Hz. The FFT is just a fast way to
+compute the DFT. The POWER SPECTRUM is |X(k)|^2.
+HANN WINDOW: cutting a 20 s piece out of a longer signal is like multiplying it
+by a rectangle. The sharp edges create "spectral leakage": a pure sine wave
+spreads power into neighbouring frequencies and strong peaks hide weak ones.
+Multiplying the piece by a smooth bell shape
+        w(n) = 0.5 - 0.5 * cos( 2*pi*n / (N-1) )
+that goes smoothly to 0 at both ends removes this problem (peaks become
+clean at the price of being slightly wider).
+ZERO PADDING to 8192 points: we add zeros after the 600 samples before the FFT.
+It does NOT add real information and does not allow to separate two very close
+frequencies, but it computes the spectrum on a much finer grid (bin spacing
+fs/8192 = 0.0037 Hz = 0.22 BPM instead of fs/600 = 0.05 Hz = 3 BPM). So the peak
+position can be read precisely, instead of being forced onto a coarse grid.
+(A coarse grid makes the estimates repeat the same few values, e.g. 98.99.)
+PEAK PICKING: after the transform we keep only bins between 0.7 and 3.0 Hz and
+take the bin with the highest power: HR = 60 * f_peak. The strongest sine wave
+in the allowed band is assumed to be the pulse.
+
+4.12  WELCH METHOD (the baseline) AND WHY WE REPLACED IT
+----------------------------------------------------------
+Welch: cut the window into overlapping segments, window each, FFT each, and
+average the power spectra. Averaging reduces the random variation (variance)
+of the spectrum, which is great for noisy stationary signals, but it makes
+each segment shorter so the frequency resolution becomes worse. A typical setting uses segments of up to 1024 samples. Because we first clean the signal
+(difference + clipping + band-pass) and later combine three regions and several
+windows by other means, a single full-length FFT with a fine frequency grid was
+simpler and more precise. (Welch itself is not wrong; the big error of the baseline
+came from the noise peaks, not from Welch.)
+
+4.13  COMBINING THE THREE REGIONS (spectrum fusion)
+---------------------------------------------------
+NORMALISE each region's spectrum so it sums to 1:   S(k) = P(k) / sum_j P(j)
+ADD the three:   S_total(k) = S_forehead(k) + S_left(k) + S_right(k)
+TAKE the peak of S_total.
+WHY IT WORKS: the real pulse has ONE frequency, the same in all regions of the
+same face at the same time, so the three spectra have a peak at the SAME place
+and these peaks add up (3 times as high). Disturbances are mostly DIFFERENT in
+each region (hair moves in the forehead, a shadow crosses one cheek, glare on
+the other), so their peaks are at different frequencies and each gets only
+1/3 of the weight. After adding, the true peak wins even when one region is bad.
+It is the same idea as measuring with three sensors and agreeing on the answer.
+WHY NORMALISE FIRST: a noisy region usually has larger total power; without
+normalising it would dominate the sum (tested: MAE 5.9 instead of 3.8). After
+normalising every region has the same vote.
+WHY ADD THE SPECTRA AND NOT AVERAGE THE SIGNALS: signals of different regions
+can have different amplitudes and small time shifts (pulse wave arrives a bit
+later in the cheek than in the forehead), so adding them as waveforms could
+partly cancel; powers of spectra have no phase, they always add up.
+Alternatives we tested: product of spectra (a peak must be present in ALL
+regions: 4.7), maximum (4.5), sum (3.8 - best and simplest).
+
+4.14  MEDIAN SMOOTHING OVER WINDOWS
+-----------------------------------
+        HR_final(w) = median( HR(w), HR(w-1), HR(w-2) )
+WHAT: a median filter of length 3 over the sequence of window estimates.
+WHY: the heart rate of a resting person changes slowly, so three neighbouring
+estimates should be similar. If one window picks a wrong peak (a spike in the
+estimate sequence) the median throws it away completely: with three values
+[100, 62, 101] the median is 100. A mean would give 88 (wrong). The median
+needs only past windows (causal) so it could work live too.
+
+4.15  THE REFERENCE (GROUND TRUTH) AND HOW WE COMPARE
+-----------------------------------------------------
+The data set has a finger pulse-oximeter signal (ppg_signal) and the heart rate
+computed from it (hr_bpm), one value per video frame with its own time stamp.
+For each 20 s window we average hr_bpm values whose time is inside the window,
+ignoring values <= 10 BPM (the sensor writes tiny values when it loses the
+finger, which are not a valid heart rate). The error of a window is
+        err = estimate - reference     (positive = we say too fast)
+
+4.16  THE ERROR METRICS (how to read the numbers)
+-------------------------------------------------
+n = number of windows, e = estimate, r = reference, err = e - r.
+  MAE  = mean(|err|)        "On average we are wrong by this many BPM." Easy to
+                             understand, every error counts equally.
+  MSE  = mean(err^2)        Squares the errors; big errors count much more.
+  RMSE = sqrt(MSE)          Same unit as BPM; always >= MAE; if RMSE is much
+                             larger than MAE there are a few very bad windows
+                             (our case: MAE 3.8, RMSE 7.0 = a few failures).
+  MAPE = mean(|err|/r)*100  Error as % of the true HR (a 5 BPM error matters
+                             more at 60 BPM than at 120 BPM).
+  Bias = mean(err)          Negative: we tend to under-estimate; zero: no
+                             systematic shift (ours: -0.75).
+  Pearson r  = covariance(e, r) / ( std(e) * std(r) )
+                             Between -1 and 1. 1 means our estimates go up and
+                             down exactly with the reference (a good estimator
+                             can have a small bias but r close to 1). Ours 0.93.
+Overall numbers use all windows of all subjects together.
+
+4.17  SUMMARY TABLE: EACH METHOD, ITS JOB, AND ITS EFFECT
+---------------------------------------------------------
+ Method                        Job                                 Effect on MAE (BPM)
+ MediaPipe landmarks           find skin regions, follow motion    enables everything
+ Skin mask (HSV)               remove glare / non-skin pixels      cleaner signal
+ Spatial mean of green         noise reduction (~sqrt N)           raw signal
+ FFT instead of Welch          finer peak position                 19.05 -> 18.09
+ First difference              suppress slow drift / breathing     18.09 -> 10.83
+ MAD clipping (2 s)            reduce motion spikes                10.83 -> 9.53
+ Median of 3 windows           remove one-window mistakes          9.53  -> 8.37
+ Forehead + 2 cheeks fusion    cancel region-specific noise        8.37  -> 3.82
+(MAE values measured on the 42 subjects; the band-pass 0.7-3.0 Hz and the Hann
+window are used in all rows. First row = basic baseline.)
+
+4.18  OTHER rPPG METHODS WE DID NOT USE (to understand the choice)
+-------------------------------------------------------------------
+ - ICA / PCA on R,G,B (blind source separation) and CHROM / POS (colour
+   combinations) use all three colour channels. This project is restricted to the GREEN
+   channel only, so they are outside its scope, though they are common in
+   papers.
+ - Neural-network rPPG (e.g. deep models) need training data and are excluded by the rule "no machine
+   learning for the heart rate".
+ - Peak counting in the time domain instead of FFT: possible but much more
+   sensitive to noise; FFT uses the whole 20 s at once.
+
+5. LINE-BY-LINE WALKTHROUGH OF EVERY CODE FILE
+==============================================
+(Everything the code does, in the order it happens.)
+
+(Everything the code does, in the order it happens.)
+
+--- 01_landmark_tracking/track_landmarks.py ---------------------------
+ 1. Constants: MODEL = models/face_landmarker.task. REGIONS = the MediaPipe
+    point numbers of forehead / left cheek / right cheek. SHRINK = how much
+    each outline is shrunk (0.65 forehead, 0.85 cheeks). COLORS = outline
+    colours in the video (BGR: yellow, cyan, magenta).
+ 2. outline(face, name, w, h): takes the model's normalised points
+    (x, y in 0..1), converts them to pixels (x*width, y*height), shrinks them
+    towards the polygon centre (P' = C + s*(P-C)), moves the forehead up by
+    1.5 % of the image height, and returns integer pixel coordinates.
+ 3. track(folder):
+      a. opens subjectN/vid.mp4 with OpenCV, reads fps and image size;
+      b. creates the output video landmarks.mp4 (same fps/size, mp4v codec);
+      c. creates the MediaPipe FaceLandmarker in VIDEO mode (it follows the
+         face from frame to frame, needs increasing time stamps in ms);
+      d. loop over frames: read frame -> time stamp (ms) from the video ->
+         convert BGR to RGB (MediaPipe wants RGB) -> detect_for_video;
+      e. if a face was found: draw every returned point as a small green
+         circle (these are the dots), compute the 3 outlines and draw them;
+      f. save one row per frame: frame_index, timestamp_seconds,
+         face_detected and the three outlines as text "x,y x,y ...";
+      g. write the video frame; at the end save roi_landmarks.csv.
+ 4. main: takes optional subject names from the command line (default: all
+    subjects), sorts them numerically and processes 5 videos in parallel with
+    multiprocessing.Pool(5) (each worker has its own MediaPipe model).
+    Time: about 15 s per video, ~4 min for all 42.
+
+--- 02_green_extraction/extract_green.py ------------------------------
+ 1. skin_mask(frame, region): converts the frame to HSV and keeps pixels with
+       hue 0-25 or 130-179, saturation 15-160, value 60-250  (skin colours),
+    then removes glare (value >= 235 and saturation <= 35). The result is
+    AND-ed with the region polygon, so only skin pixels inside the outline stay.
+ 2. read_outline(text): turns "x,y x,y ..." back into a pixel array.
+ 3. extract(folder):
+      a. reads roi_landmarks.csv (empty outline = face not found) and opens
+         the video again, frame by frame in the same order;
+      b. for each region: fill the polygon, apply skin_mask, count valid
+         pixels, compute the mean of the GREEN channel over valid pixels
+         (OpenCV stores colours as Blue, Green, Red, so green = index 1);
+         if there are no valid pixels or no face the value is left empty;
+      c. tints the kept pixels green in roi_detected.mp4 (60 % original +
+         40 % green) and draws the outline, so you can SEE which pixels count;
+      d. saves regions_green.csv (subject, frame_index, timestamp_seconds,
+         face_detected, <region>_valid_pixels, <region>_green_mean).
+    It stops with an error if the video has fewer frames than the CSV.
+
+--- 03_hr_estimation/estimate_hr.py ------------------------------------
+ 1. Constants: REGIONS, WINDOW=20 s, STEP=5 s, TRIM=5 s, LOW/HIGH=0.7/3.0 Hz,
+    CLIP=2, SMOOTH=3.
+ 2. clean_signal(green, fps): difference -> robust clipping -> Butterworth
+    band-pass (sosfiltfilt) -> remove mean (equations in sections 4.8-4.10).
+ 3. power_spectrum(piece, fps): Hann window, 8192-point FFT, power, keep the
+    0.7-3.0 Hz bins, divide by the sum (equations in section 4.11).
+ 4. process_subject(folder):
+      a. read regions_green.csv and ground_truth.csv; drop reference rows with
+         hr_bpm <= 10 (invalid values of the data set);
+      b. fps = (number of frames - 1) / (last time - first time), so it uses
+         the real time stamps of the video (not a nominal fps);
+      c. for each region: fill missing green values (interpolate between
+         neighbours, back/forward fill at the ends) and run clean_signal;
+      d. slide the window: start = 5, 10, 15, ... while start + 20 <= video
+         length - 5 s; take the samples with start <= t < start+20;
+      e. spectrum of each region, add them, take the BPM at the maximum
+         (sections 4.11, 4.13), append it to a history list;
+      f. estimate = median of the last 3 history values (section 4.14);
+      g. reference of the window = mean of ground-truth hr_bpm with a time
+         stamp inside the same window;
+      h. compute error, |error|, error^2, |error|/reference*100 per window and
+         save hr_windows.csv; save metrics.csv through metrics();
+      i. save timing_alignment.csv: video frames, reference rows, whether they
+         are equal, last time of video and of reference, their difference,
+         and the % of frames in which the face was found.
+ 5. metrics(windows, name): MAE, MSE, RMSE, MAPE, bias, Pearson r (section 4.16).
+    It is also imported by step 5 so the OVERALL row uses the same code.
+
+--- 04_subject_excel/export_subject_excel.py ---------------------------
+ save_excel(path, sheets): writes tables to an .xlsx with pandas/openpyxl,
+ bold white header on dark blue, frozen header row, filter, auto column
+ width (max 30). main: for every subject creates ground_truth.xlsx (sheet
+ "Ground Truth") and processing.xlsx (sheets Landmark outlines, Green
+ extraction, HR windows, Metrics, Timing).
+
+--- 05_final_summary/build_final_report.py -----------------------------
+ Reads hr_windows.csv / metrics.csv / timing_alignment.csv of all 42
+ subjects, adds the OVERALL row computed from all windows together, and saves
+ final_results.xlsx (Summary, All HR windows, Timing audit). It imports
+ metrics() from step 3 and save_excel() from step 4 so nothing is duplicated.
+
+6. EXPERIMENTS AND RESULTS
+==========================
+All numbers: 42 subjects, 320 scored windows, MAE in BPM (lower is better).
+Band 0.7-3.0 Hz, 20 s windows, 5 s step.
+
+ Basic baseline (forehead, raw green, band-pass, Welch peak)   19.05   RMSE 29.11  r 0.39
+ forehead, FFT instead of Welch, raw signal                    18.09
+ + first difference                                            10.83
+ + spike clipping                                               9.53
+ + median of 3 windows                                          8.37   (forehead only)
+ left cheek only (same cleaning)                                5.74
+ right cheek only                                               6.18
+ both cheeks                                                    4.77
+ forehead + both cheeks  (FINAL)                                3.82   RMSE 7.02
+                                                                MAPE 4.18 %  r 0.926
+Subsets of the final result: 38 subjects (all except 5, 11, 20, 38): MAE 3.95;
+subjects 5, 11, 20, 38: MAE 2.41, r 0.967. Share of windows with error <= 5 BPM:
+81.6 %.
+
+Parameter checks (3-region fusion, MAE):
+  band 0.75-2.2 Hz 4.54 | 0.7-2.5 Hz 3.97 | 0.7-3.0 Hz 3.82 | 0.75-2.0 Hz 7.37
+  (too narrow: it cuts real high heart rates)
+  clip 2 -> 4.54, clip 3 -> 4.79, no clip -> 5.32
+  median of 1 -> 5.24, 3 -> 4.54, 5 -> 4.37 (these three with band 0.75-2.2)
+With only the forehead a narrow band helped (it hides noise); with the
+three-region fusion the noise is already cancelled, so the wide band is best.
+Moderate values (clip 2, median 3) were kept instead of the most extreme ones.
+Fusion rules tried: sum of normalised spectra (3.8, chosen), product (4.7),
+maximum (4.5), sum of raw powers without normalising (5.9).
+Tried and dropped (no gain): following the previous estimate, moving-average
+detrend, 10 s / 15 s windows, a harmonic (2 x frequency) rule.
+Worst subjects (MAE): subject26 22.2, subject48 20.9, subject3 13.5,
+subject24 10.3. All others are below 8.
+
+
+7. OUTPUT FILES
+===============
+regions_green.csv : subject, frame_index, timestamp_seconds, face_detected,
+   <region>_valid_pixels and <region>_green_mean for forehead, left_cheek,
+   right_cheek.
+hr_windows.csv : window start/end, estimated HR, reference mean HR, error,
+   absolute error, squared error, absolute % error, reference samples used.
+metrics.csv : windows scored/total, mean reference/estimated HR, MAE, MSE, RMSE,
+   MAPE, bias, Pearson r.
+timing_alignment.csv : frames, reference rows, frame-count match, end times,
+   end offset, % of frames with a face.
+landmarks.mp4 : original video + green MediaPipe face-mesh dots + outlines
+   (yellow forehead, cyan left cheek, magenta right cheek).
+roi_detected.mp4 : original video with the kept skin pixels tinted green.
+final_results.xlsx : sheets Summary (per subject + OVERALL), All HR windows,
+   Timing audit. Header: bold white on blue, frozen first row, filter on.
+   OVERALL is computed from all windows together, not from subject averages.
+
+
+8. DETAILS
+================
+* Hair problem (important): the skin mask is only a COLOUR test. Reddish or
+  light-brown hair (subject 38's fringe) has colours inside the skin range, so
+  it is counted as skin. The forehead signal of such subjects is therefore
+  partly hair. The method still works for subject 38 (MAE 1.1) because the
+  two cheeks, which are on clean skin, dominate the added spectrum. A future
+  improvement is weighting each region by its signal quality, or a texture
+  test (hair has strong edges, skin is smooth).
+* Missing values: if a frame has no face or no skin pixel, its green value is
+  empty; it is filled by linear interpolation before filtering. In this data
+  set the face was found in 100 % of the frames of all 42 subjects.
+* Windows without reference: a few windows of the new subjects have no valid
+  reference HR (all values <= 10); they are counted in windows_total (322) but
+  not scored (320).
+* Time stamps: video times come from the video itself (CAP_PROP_POS_MSEC),
+  reference times from ground_truth.csv; both start at 0 and are NOT warped or
+  re-aligned ("no clock warp"). timing_alignment.csv shows
+  frame counts match for all subjects and the end times differ by < 1 s.
+* Why 20 s windows / 5 s step / 5 s trim / ignoring reference <= 10 BPM: common,
+  simple choices that keep the evaluation consistent for every subject.
+* Parameters and what happens if you change them: LOW/HIGH define the allowed
+  HR range (42-180 BPM); CLIP smaller = more motion rejection but also cuts
+  real pulse peaks; SMOOTH larger = smoother but slower to follow HR changes;
+  WINDOW longer = more precise but slower; SHRINK smaller = outline closer to
+  the region centre (fewer border pixels such as hair/eyes).
+
+
+9. HONEST LIMITS
+================
+  - Parameters (band, clip level 2, median 3, cheek size) were chosen by
+    testing on these same 42 subjects; there is no separate test set, so 3.82
+    is a little optimistic for new videos. The method has few parameters, so
+    the risk of over-fitting is small.
+  - MediaPipe is a learned model; it is used only to find the face. The HR
+    estimation itself uses no learning.
+  - Hair on the forehead is not removed by the colour-based skin mask (see
+    section 8); cheeks are cleaner. Quality weighting per region would help.
+  - Subjects 26 and 48 still fail (probably strong motion or a bad signal): the
+    wrong peak is stronger than the pulse.
+  - The reference HR in a window is a mean, but real HR can change inside the
+    window.
+  - Beards or glasses on the cheeks reduce quality (the skin mask removes only
+    some of it).
+
+
+
+11. DEVELOPMENT LOG (what was done, in order)
+=============================================
+ 1. Looked at the data: videos, ground-truth files, format of the outputs.
+ 2. Built a test harness that evaluates any method the same way (same windows,
+    same reference rule, same metrics) and implemented the basic baseline
+    (forehead, raw green, Welch) -> MAE 16-19 BPM.
+ 3. Studied the errors per subject: many 110 BPM subjects were estimated near
+    60 BPM -> slow noise stronger than the pulse.
+ 4. Tested ideas on the forehead signal: FFT vs Welch, band limits, tracking the
+    previous value, detrending, window length, harmonics. Kept: first
+    difference, spike clipping, median smoothing.
+ 5. Added MediaPipe tracking and two cheek regions; wrote the extraction code;
+    tested on one subject (checked time stamps, values, and a frame image);
+    enlarged the cheek outlines (shrink 0.7 -> 0.85) after looking at the frame.
+ 6. Extracted the signals of all 42 subjects in parallel (~4 min).
+ 7. Compared forehead only, each cheek, both cheeks, all three, with several
+    fusion rules; tuned band, clip and median on the fusion.
+ 8. Made an ablation table (the contribution of each step) and a per-subject
+    check.
+ 9. Inspected which pixels are used for a subject with a fringe (subject 38)
+    and found that the HSV skin mask does not remove reddish-brown hair on the
+    forehead; cheeks were clean (see section 8).
+10. Added the face-mesh dots to the video output (landmarks.mp4).
+11. Split the code into one folder per step (01 ... 05), so each step reads the
+    files made by the previous one; steps 3-5 reuse each other's functions.
+12. Re-ran the complete pipeline 01 -> 05 from scratch: same result (MAE 3.82).
+13. Wrote README.md and this file.
